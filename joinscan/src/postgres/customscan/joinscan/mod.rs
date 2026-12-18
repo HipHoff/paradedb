@@ -151,7 +151,9 @@ pub mod scan_state;
 pub(crate) mod vector_explain;
 pub mod window_func;
 
-use self::build::{FunctionRti, JoinCSClause, PlannerRootId, RelNode, RelationAlias};
+use self::build::{
+    FunctionRti, JoinCSClause, LimitOwnership, PlannerRootId, RelNode, RelationAlias,
+};
 use self::planning::{
     collect_join_sources_base_rel, collect_required_fields, ensure_score_bubbling, extract_orderby,
     get_score_func_rti, pathkey_uses_scores_from_source, validate_order_by,
@@ -357,9 +359,7 @@ fn collect_absorbed_subplan_ids(plan: &RelNode) -> HashSet<i32> {
 fn walk_relnode_for_subplan_ids(node: &RelNode, ids: &mut HashSet<i32>) {
     match node {
         RelNode::Join(j) => {
-            if let Some(plan_id) = j.subplan_id {
-                ids.insert(plan_id);
-            }
+            ids.extend(j.subplan_ids.iter().copied());
             walk_relnode_for_subplan_ids(&j.left, ids);
             walk_relnode_for_subplan_ids(&j.right, ids);
         }
@@ -410,7 +410,9 @@ unsafe fn is_limit_pushdown_safe(
         ));
     }
 
-    let absorbed_rtis: Vec<pg_sys::Index> = join_clause.plan.absorbed_rtis();
+    let absorbed_rtis = join_clause
+        .plan
+        .absorbed_rtis_for_root(PlannerRootId::from(root));
 
     // 2. Did JoinScan absorb ALL base relations? `all_baserels`, not
     // `all_query_rels`: the latter also carries outer-join relids (PG16+),
@@ -498,7 +500,7 @@ pub unsafe fn try_create_subplan_join_paths(
         use crate::postgres::customscan::qual_inspect::is_subplan;
         let bri = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo);
         let has_or_subplan = bri.iter_ptr().any(|ri| {
-            let clause = (*ri).clause as *mut pg_sys::Node;
+            let clause = (*ri).clause.cast::<pg_sys::Node>();
             if clause.is_null() {
                 return false;
             }
@@ -522,7 +524,6 @@ pub unsafe fn try_create_subplan_join_paths(
         None => return Vec::new(),
     };
     let plan = collected.plan;
-    let join_keys = collected.join_keys;
 
     // Only proceed if the plan actually contains a join (from SubPlan extraction).
     if !plan.has_semi_or_anti() {
@@ -552,10 +553,16 @@ pub unsafe fn try_create_subplan_join_paths(
     }
 
     // Phase 1: validate + build JoinCSClause.
+    // Because this path attaches to `RELOPT_BASEREL`, PostgreSQL keeps its own
+    // outer `Limit` node above us to apply `OFFSET`; mark ownership accordingly
+    // so DataFusion emits `offset + limit` rows with `skip = 0`.
     let has_distinct = !(*(*root).parse).distinctClause.is_null();
     let (join_clause, limit_offset) =
-        match JoinScan::validate_and_build_clause(root, plan.clone(), &join_keys, has_distinct) {
-            Ok(res) => res,
+        match JoinScan::validate_and_build_clause(root, plan.clone(), has_distinct) {
+            Ok((clause, lo)) => (
+                clause.with_limit_ownership(LimitOwnership::OuterLimitNode),
+                lo,
+            ),
             Err(reason) => return decline(reason),
         };
 
@@ -635,7 +642,6 @@ impl JoinScan {
     unsafe fn validate_and_build_clause(
         root: *mut pg_sys::PlannerInfo,
         plan: RelNode,
-        join_keys: &[build::JoinKeyPair],
         has_distinct: bool,
     ) -> Result<(JoinCSClause, Option<LimitOffset>), JoinDeclineReason> {
         let all_sources = plan.sources();
@@ -817,53 +823,83 @@ impl JoinScan {
         let columnar_decline = JoinDeclineReason::new(
             "JoinScan not used: join conditions must reference columnar indexed fields",
         );
-        for jk in join_keys {
-            let outer_source = all_sources
-                .iter()
-                .find(|s| s.contains_rti(jk.outer_rti))
-                .map(|s| s.to_source_context());
-            let inner_source = all_sources
-                .iter()
-                .find(|s| s.contains_rti(jk.inner_rti))
-                .map(|s| s.to_source_context());
-            match (outer_source, inner_source) {
-                (Some(outer), Some(inner)) => {
-                    let outer_resolved =
-                        outer.resolve_fast_field(ResTarget::Attno(jk.outer_attno), Access::Scalar);
-                    let inner_resolved =
-                        inner.resolve_fast_field(ResTarget::Attno(jk.inner_attno), Access::Scalar);
-                    match (&outer_resolved, &inner_resolved) {
-                        (Some(outer_resolved), Some(inner_resolved)) => {
-                            let either_numeric = outer_resolved
-                                .field
-                                .field_type()
-                                .is_some_and(|ft| ft.is_numeric())
-                                || inner_resolved
-                                    .field
-                                    .field_type()
-                                    .is_some_and(|ft| ft.is_numeric());
-                            if either_numeric
-                                && !numeric_pushdown_safe(
-                                    &outer_resolved.field,
-                                    outer.indexrel().ok_or(columnar_decline.clone())?,
-                                    &inner_resolved.field,
-                                    inner.indexrel().ok_or(columnar_decline.clone())?,
-                                )
-                            {
+        // Resolve each join key structurally against its owning JoinNode's left/right
+        // subtrees so an inner SubPlan relation sharing RTI 1 with an outer relation
+        // does not collide during fast-field and NUMERIC representation checks.
+        let mut resolved_key_pairs: Vec<(
+            crate::postgres::customscan::pullup::SourceContext,
+            pg_sys::AttrNumber,
+            crate::postgres::customscan::pullup::SourceContext,
+            pg_sys::AttrNumber,
+        )> = Vec::new();
+        let mut walk_join_keys = |node: &RelNode| -> Result<(), JoinDeclineReason> {
+            fn collect(
+                node: &RelNode,
+                out: &mut Vec<(
+                    crate::postgres::customscan::pullup::SourceContext,
+                    pg_sys::AttrNumber,
+                    crate::postgres::customscan::pullup::SourceContext,
+                    pg_sys::AttrNumber,
+                )>,
+            ) -> Result<(), JoinDeclineReason> {
+                match node {
+                    RelNode::Scan(_) => Ok(()),
+                    RelNode::Filter(f) => collect(&f.input, out),
+                    RelNode::Unnest(u) => collect(&u.input, out),
+                    RelNode::Join(j) => {
+                        for jk in &j.equi_keys {
+                            let Some(((left_src, left_att), (right_src, right_att))) =
+                                jk.resolve_against(&j.left, &j.right)
+                            else {
                                 return Err(JoinDeclineReason::new(
-                                    "JoinScan not used: join conditions compare NUMERIC columns with an unresolvable or mismatched representation",
+                                    "JoinScan not used: failed to resolve join keys to base relations",
                                 ));
-                            }
+                            };
+                            out.push((
+                                left_src.to_source_context(),
+                                left_att,
+                                right_src.to_source_context(),
+                                right_att,
+                            ));
                         }
-                        _ => {
-                            return Err(columnar_decline);
-                        }
+                        collect(&j.left, out)?;
+                        collect(&j.right, out)
+                    }
+                }
+            }
+            collect(node, &mut resolved_key_pairs)
+        };
+        walk_join_keys(&plan)?;
+        for (outer, outer_attno, inner, inner_attno) in resolved_key_pairs {
+            let outer_resolved =
+                outer.resolve_fast_field(ResTarget::Attno(outer_attno), Access::Scalar);
+            let inner_resolved =
+                inner.resolve_fast_field(ResTarget::Attno(inner_attno), Access::Scalar);
+            match (&outer_resolved, &inner_resolved) {
+                (Some(outer_resolved), Some(inner_resolved)) => {
+                    let either_numeric = outer_resolved
+                        .field
+                        .field_type()
+                        .is_some_and(|ft| ft.is_numeric())
+                        || inner_resolved
+                            .field
+                            .field_type()
+                            .is_some_and(|ft| ft.is_numeric());
+                    if either_numeric
+                        && !numeric_pushdown_safe(
+                            &outer_resolved.field,
+                            outer.indexrel().ok_or(columnar_decline.clone())?,
+                            &inner_resolved.field,
+                            inner.indexrel().ok_or(columnar_decline.clone())?,
+                        )
+                    {
+                        return Err(JoinDeclineReason::new(
+                            "JoinScan not used: join conditions compare NUMERIC columns with an unresolvable or mismatched representation",
+                        ));
                     }
                 }
                 _ => {
-                    return Err(JoinDeclineReason::new(
-                        "JoinScan not used: failed to resolve join keys to base relations",
-                    ));
+                    return Err(columnar_decline);
                 }
             }
         }
@@ -1758,15 +1794,19 @@ impl CustomScan for JoinScan {
             // match EXPLAIN ANALYZE.
             let expr_context = crate::postgres::utils::ExprContextGuard::new();
             let runtime = PgTokioRuntime::new().expect("Failed to create tokio runtime");
-            let runtime_limit_offset = join_clause
-                .limit_offset
-                .as_ref()
-                .filter(|lo| lo.has_any_param())
-                .and_then(|lo| {
-                    let mut resolved = lo.clone();
-                    resolved.resolve_mut(state.csstate.ss.ps.state)?;
-                    Some((resolved.static_offset()?, resolved.static_limit()?))
-                });
+            let runtime_limit_offset =
+                join_clause
+                    .limit_offset
+                    .as_ref()
+                    .filter(|lo| lo.has_any_param())
+                    .and_then(|lo| {
+                        let mut resolved = lo.clone();
+                        resolved.resolve_mut(state.csstate.ss.ps.state)?;
+                        Some(join_clause.limit_ownership.datafusion_skip_fetch(
+                            resolved.static_offset()?,
+                            resolved.static_limit()?,
+                        ))
+                    });
             let build_with = |ctx: &datafusion::prelude::SessionContext, bytes: &[u8]| {
                 let logical_plan = deserialize_logical_plan_for_explain(
                     bytes,
@@ -1904,6 +1944,7 @@ impl CustomScan for JoinScan {
                 // pushed in `build_clause_df`.
                 let runtime_limit_offset = {
                     let estate = state.csstate.ss.ps.state;
+                    let ownership = join_clause.limit_ownership;
                     join_clause
                         .limit_offset
                         .as_mut()
@@ -1912,13 +1953,13 @@ impl CustomScan for JoinScan {
                             let lo = lo
                                 .resolve_mut(estate)
                                 .expect("LIMIT must be resolvable from EState");
-                            let fetch = lo
+                            let limit = lo
                                 .static_limit()
                                 .expect("static_limit must succeed after resolve_mut");
-                            let skip = lo
+                            let offset = lo
                                 .static_offset()
                                 .expect("static_offset must succeed after resolve_mut");
-                            (skip, fetch)
+                            ownership.datafusion_skip_fetch(offset, limit)
                         })
                 };
 
@@ -2712,6 +2753,12 @@ impl JoinScan {
             datafusion_build::extract_join_tree_from_parse(root, &sources, path_info)
                 .map_err(|e| warn(JoinDeclineReason::new(format!("JoinScan not used: {e}"))))?;
 
+        // Lower unprojected unique-key LEFT/RIGHT joins with cross-table OR search arms
+        // into LeftMark joins before activation/tagging checks.
+        let external_rtis =
+            planning::collect_external_referenced_rtis(root, &multi_table_clauses, &plan);
+        planning::lower_left_joins_to_mark(&mut plan, &external_rtis);
+
         // Need at least one search predicate in the plan (unless enable_custom_scan_without_operator is set).
         // Quietly decline before validating clauses or join shapes to avoid false-alarm planner warnings.
         // The planner can simplify the operator out of the quals, so the query as written counts too.
@@ -2744,10 +2791,9 @@ impl JoinScan {
         plan.prune_redundant_transitive_equi_keys();
 
         let has_distinct = !(*parse).distinctClause.is_null();
-        let join_keys = plan.join_keys();
 
         let (join_clause, limit_offset) =
-            Self::validate_and_build_clause(root, plan, &join_keys, has_distinct).map_err(warn)?;
+            Self::validate_and_build_clause(root, plan, has_distinct).map_err(warn)?;
 
         let path = Self::finalize_clause_into_path(
             root,
